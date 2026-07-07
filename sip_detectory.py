@@ -3,15 +3,22 @@ from collections import defaultdict
 from datetime import datetime
 import json
 
-APPROVED_PREFIX = "192.168.1."
+# Trusted SIP devices
+TRUSTED_IPS = [
+    "192.168.1.89",   # Asterisk
+    "192.168.1.161",  # Zoiper
+    "192.168.1.165"   # Softphone
+]
 
 ip_stats = defaultdict(lambda: {
     "register": 0,
     "invite": 0,
-    "options": 0
+    "options": 0,
+    "failed_reg": 0
 })
 
 def create_alert(ip, attack_type, severity, risk_score, count, action):
+
     alert = {
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "source_ip": ip,
@@ -27,6 +34,11 @@ def create_alert(ip, attack_type, severity, risk_score, count, action):
     print(json.dumps(alert, indent=4))
     print("=" * 60 + "\n")
 
+    # Save alerts to file
+    with open("sip_alerts.log", "a") as logfile:
+        logfile.write(json.dumps(alert) + "\n")
+
+
 def process_packet(packet):
 
     if not packet.haslayer(IP):
@@ -41,12 +53,14 @@ def process_packet(packet):
         return
 
     ip = packet[IP].src
+    timestamp = datetime.now().strftime("%H:%M:%S")
 
+    # REGISTER Detection
     if "REGISTER" in payload:
         ip_stats[ip]["register"] += 1
-        print(f"[REGISTER] {ip}")
+        print(f"[{timestamp}] [REGISTER] {ip}")
 
-        if ip_stats[ip]["register"] == 11:
+        if ip_stats[ip]["register"] >= 10:
             create_alert(
                 ip,
                 "Registration Flood",
@@ -56,11 +70,12 @@ def process_packet(packet):
                 "Block IP and investigate."
             )
 
+    # INVITE Detection
     if "INVITE" in payload:
         ip_stats[ip]["invite"] += 1
-        print(f"[INVITE] {ip}")
+        print(f"[{timestamp}] [INVITE] {ip}")
 
-        if ip_stats[ip]["invite"] == 31:
+        if ip_stats[ip]["invite"] >= 30:
             create_alert(
                 ip,
                 "INVITE Flood",
@@ -70,21 +85,39 @@ def process_packet(packet):
                 "Apply rate limiting."
             )
 
+    # OPTIONS Detection
     if "OPTIONS" in payload:
         ip_stats[ip]["options"] += 1
-        print(f"[OPTIONS] {ip}")
+        print(f"[{timestamp}] [OPTIONS] {ip}")
 
-        if ip_stats[ip]["options"] == 51:
+        if ip_stats[ip]["options"] >= 50:
             create_alert(
                 ip,
-                "OPTIONS Flood",
+                "OPTIONS Flood / SIP Scan",
                 "HIGH",
                 85,
                 ip_stats[ip]["options"],
-                "Filter excessive OPTIONS requests."
+                "Investigate SIP scanning activity."
             )
 
-    if not ip.startswith(APPROVED_PREFIX):
+    # Failed Registration Detection
+    if "401 Unauthorized" in payload or "403 Forbidden" in payload:
+        ip_stats[ip]["failed_reg"] += 1
+
+        print(f"[{timestamp}] [FAILED REGISTER] {ip}")
+
+        if ip_stats[ip]["failed_reg"] >= 5:
+            create_alert(
+                ip,
+                "Possible SIP Brute Force",
+                "CRITICAL",
+                90,
+                ip_stats[ip]["failed_reg"],
+                "Block IP and reset credentials."
+            )
+
+    # External SIP Activity
+    if ip not in TRUSTED_IPS:
         if ("REGISTER" in payload or
             "INVITE" in payload or
             "OPTIONS" in payload):
@@ -100,11 +133,11 @@ def process_packet(packet):
 
 print("=" * 60)
 print("REAL-TIME SIP THREAT DETECTOR")
-print("Monitoring SIP Traffic")
+print("Monitoring SIP Traffic on SIP Ports 5060/5061")
 print("=" * 60)
 
 sniff(
-    filter="port 5060 or port 5061",
+    filter="udp port 5060 or udp port 5061",
     prn=process_packet,
     store=False
 )
