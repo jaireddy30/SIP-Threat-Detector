@@ -1,0 +1,249 @@
+from scapy.all import sniff, IP, Raw
+from collections import defaultdict
+from datetime import datetime
+import requests
+import json
+
+# ==========================================
+# CONFIGURATION
+# ==========================================
+
+APPROVED_PREFIX = "192.168.1."
+
+location_cache = {}
+
+external_alerted = set()
+
+ip_stats = defaultdict(lambda: {
+    "register": 0,
+    "invite": 0,
+    "options": 0
+})
+
+# ==========================================
+# GEOLOCATION LOOKUP
+# ==========================================
+
+def get_location(ip):
+
+    if ip in location_cache:
+        return location_cache[ip]
+
+    try:
+        response = requests.get(
+            f"http://ip-api.com/json/{ip}",
+            timeout=3
+        )
+
+        data = response.json()
+
+        result = {
+            "country": data.get("country", "Unknown"),
+            "region": data.get("regionName", "Unknown"),
+            "city": data.get("city", "Unknown"),
+            "isp": data.get("isp", "Unknown")
+        }
+
+        location_cache[ip] = result
+
+        return result
+
+    except Exception:
+
+        return {
+            "country": "Unknown",
+            "region": "Unknown",
+            "city": "Unknown",
+            "isp": "Unknown"
+        }
+
+# ==========================================
+# ALERT LOGGING
+# ==========================================
+
+def log_alert(alert):
+
+    with open("sip_alerts.log", "a") as logfile:
+        logfile.write(json.dumps(alert) + "\n")
+
+# ==========================================
+# ALERT CREATION
+# ==========================================
+
+def create_alert(
+    ip,
+    attack_type,
+    severity,
+    risk_score,
+    count,
+    action
+):
+
+    location = get_location(ip)
+
+    alert = {
+        "timestamp": datetime.now().strftime(
+            "%Y-%m-%d %H:%M:%S"
+        ),
+        "source_ip": ip,
+        "country": location["country"],
+        "region": location["region"],
+        "city": location["city"],
+        "isp": location["isp"],
+        "attack_type": attack_type,
+        "severity": severity,
+        "risk_score": risk_score,
+        "event_count": count,
+        "recommended_action": action
+    }
+
+    print("\n" + "=" * 70)
+    print("SECURITY ALERT")
+    print(json.dumps(alert, indent=4))
+    print("=" * 70 + "\n")
+
+    log_alert(alert)
+
+# ==========================================
+# PACKET PROCESSING
+# ==========================================
+
+def process_packet(packet):
+
+    if not packet.haslayer(IP):
+        return
+
+    if not packet.haslayer(Raw):
+        return
+
+    try:
+        payload = packet[Raw].load.decode(
+            errors="ignore"
+        )
+    except:
+        return
+
+    ip = packet[IP].src
+
+    location = get_location(ip)
+
+    print(
+        f"\n[IP] {ip} | "
+        f"{location['country']} | "
+        f"{location['city']} | "
+        f"{location['isp']}"
+    )
+
+    # -------------------------
+    # REGISTER Detection
+    # -------------------------
+
+    if "REGISTER" in payload:
+
+        ip_stats[ip]["register"] += 1
+
+        print(
+            f"[REGISTER] {ip} "
+            f"Count={ip_stats[ip]['register']}"
+        )
+
+        if ip_stats[ip]["register"] == 11:
+
+            create_alert(
+                ip,
+                "Registration Flood",
+                "HIGH",
+                80,
+                ip_stats[ip]["register"],
+                "Block IP and investigate."
+            )
+
+    # -------------------------
+    # INVITE Detection
+    # -------------------------
+
+    if "INVITE" in payload:
+
+        ip_stats[ip]["invite"] += 1
+
+        print(
+            f"[INVITE] {ip} "
+            f"Count={ip_stats[ip]['invite']}"
+        )
+
+        if ip_stats[ip]["invite"] == 31:
+
+            create_alert(
+                ip,
+                "INVITE Flood",
+                "CRITICAL",
+                95,
+                ip_stats[ip]["invite"],
+                "Apply rate limiting."
+            )
+
+    # -------------------------
+    # OPTIONS Detection
+    # -------------------------
+
+    if "OPTIONS" in payload:
+
+        ip_stats[ip]["options"] += 1
+
+        print(
+            f"[OPTIONS] {ip} "
+            f"Count={ip_stats[ip]['options']}"
+        )
+
+        if ip_stats[ip]["options"] == 51:
+
+            create_alert(
+                ip,
+                "OPTIONS Flood",
+                "HIGH",
+                85,
+                ip_stats[ip]["options"],
+                "Filter excessive OPTIONS requests."
+            )
+
+    # -------------------------
+    # External SIP Activity
+    # -------------------------
+
+    if (
+        not ip.startswith(APPROVED_PREFIX)
+        and ip not in external_alerted
+    ):
+
+        if (
+            "REGISTER" in payload
+            or "INVITE" in payload
+            or "OPTIONS" in payload
+        ):
+
+            create_alert(
+                ip,
+                "External SIP Activity",
+                "HIGH",
+                90,
+                1,
+                "Investigate unknown SIP source."
+            )
+
+            external_alerted.add(ip)
+
+# ==========================================
+# START DETECTOR
+# ==========================================
+
+print("=" * 70)
+print("REAL-TIME SIP THREAT DETECTOR WITH GEOLOCATION")
+print("Monitoring SIP Traffic on Ports 5060 and 5061")
+print(f"Approved Network: {APPROVED_PREFIX}0/24")
+print("=" * 70)
+
+sniff(
+    filter="port 5060 or port 5061",
+    prn=process_packet,
+    store=False
+)
